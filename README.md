@@ -62,4 +62,5 @@ cargo run --example fixture -- --snap assets/sample.png --scale 2 --theme light
 ```
 
 Debug builds compile dependencies with optimisations so OCR stays quick while developing.
-On Linux a window needs `libxkbcommon-x11-0`, `libxcursor1` and a Vulkan driver.
+On Linux, building needs `libxkbcommon-dev` and `libwayland-dev`, and a window needs
+`libxkbcommon-x11-0`, `libxcursor1` and a Vulkan driver.

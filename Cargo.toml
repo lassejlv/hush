@@ -18,6 +18,9 @@ rten-tensor = "0.28"
 regex = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [features]
 hot = ["rune/hot"]
 tooling = ["rune/tooling"]

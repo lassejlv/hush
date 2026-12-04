@@ -9,6 +9,8 @@
 //! cargo test
 //! ```
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ocr;
 mod redact;
 mod scan;
@@ -538,7 +540,7 @@ fn render(pic: &Picture, rect: Rect, into: &Pixels, style: Style, strength: f32)
 }
 
 fn pictures_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = rune::dirs::home().unwrap_or_else(|| PathBuf::from("."));
     let pictures = home.join("Pictures");
     if pictures.is_dir() { pictures } else { home }
 }
@@ -627,7 +629,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(k.c.page.alpha(alpha))
         .on_secondary_press(|s: &mut App, at: PointerPress, _tx: &mut Tx| s.menu_at = Some(at))
-        .on_paste_content(|s: &mut App, content: &ClipboardContent, _tx: &mut Tx| s.paste(content))
         .on_drop_files(|s: &mut App, files: &[PathBuf], _tx: &mut Tx| {
             if let Some(path) = files.first() {
                 s.open(Source::Path(path.clone()));
@@ -669,6 +670,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .surface_fill(k.c.page.alpha(if alpha < 1.0 { 0.72 } else { 1.0 }))
         .build(&k, &mut layer);
     rune_kit::root(root, layer)
+        .on_paste_content(|s: &mut App, content: &ClipboardContent, _tx: &mut Tx| s.paste(content))
 }
 
 fn empty(s: &App, k: &Kit) -> El {
@@ -677,7 +679,7 @@ fn empty(s: &App, k: &Kit) -> El {
     } else {
         "Ctrl"
     };
-    let mut hint = row()
+    let hint = row()
         .key("hint")
         .gap(10.0)
         .center_y()
@@ -690,15 +692,7 @@ fn empty(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("open"),
         );
-    if let Some(n) = &s.notice {
-        hint = hint.child(
-            text(n.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("notice"),
-        );
-    }
-    col()
+    let mut empty = col()
         .key("empty")
         .w_full()
         .h_full()
@@ -716,7 +710,19 @@ fn empty(s: &App, k: &Kit) -> El {
                 .key("lede"),
         )
         .child(el().h(8.0))
-        .child(hint)
+        .child(hint);
+    if let Some(n) = &s.notice {
+        empty = empty.child(
+            text(n.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .max_w(380.0)
+                .align(rune::Align::Center)
+                .key("notice"),
+        );
+    }
+    empty
 }
 
 fn canvas(s: &App, doc: &Doc, k: &Kit, (ww, wh): (f32, f32), scale: f32) -> El {
@@ -1064,6 +1070,13 @@ fn spec() -> AppSpec<App> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.len() > 1 {
+        unsafe {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     if let Some(i) = args.iter().position(|a| a == "--scan") {
         let path = args.get(i + 1).expect("usage: hush --scan <image>");
         let pic =
@@ -1294,6 +1307,16 @@ mod tests {
                 "Phone"
             ]
         );
+    }
+
+    #[test]
+    fn pasting_an_image_onto_the_empty_window_opens_it() {
+        let mut rt = Runtime::new(App::new(), view, SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+        let image = ClipboardImage::from_png(SAMPLE).expect("the sample is a PNG");
+        rt.paste_content(ClipboardContent::default().with_image(image));
+        settle(&mut rt);
+        assert_eq!(rt.state.seq, 1, "the pasted picture is sent off to open");
     }
 
     #[test]
