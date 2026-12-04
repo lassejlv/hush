@@ -1,0 +1,31 @@
+{
+  "events": [
+    {
+      "t": 0.2,
+      "drop_files": {
+        "paths": [
+          "assets/sample.png"
+        ],
+        "at": [
+          540,
+          380
+        ],
+        "hover": 0.3
+      }
+    },
+    {
+      "t": 3,
+      "type": "drag",
+      "x": 700,
+      "y": 214,
+      "dx": 110,
+      "dy": 34,
+      "dur": 0.4
+    },
+    {
+      "t": 4,
+      "type": "mark",
+      "name": "end"
+    }
+  ]
+}

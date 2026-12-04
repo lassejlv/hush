@@ -1,0 +1,45 @@
+[package]
+name = "hush"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Paste a screenshot, find the emails and secrets in it, blur them."
+
+[workspace]
+
+[dependencies]
+# Rune is pre-release: one dev rev (fa69e1fa8449a97da6b56feffa7482f19ca32d8f, 2026-12-03) for every Rune crate and every patch below.
+rune = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+ocrs = "0.14"
+rten = "0.28"
+rten-imageproc = "0.28"
+rten-tensor = "0.28"
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+
+[features]
+hot = ["rune/hot"]
+tooling = ["rune/tooling"]
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "fa69e1fa8449a97da6b56feffa7482f19ca32d8f" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
+
+[profile.release]
+codegen-units = 16
+incremental = true
