@@ -1,0 +1,98 @@
+name: macOS
+# Every push and pull request builds an ad hoc signed package. A published release, or a
+# manual run with "sign" ticked, signs and notarizes it with Developer ID; only a release
+# attaches the result to itself.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign and notarize (uploads artifacts, publishes nothing)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  SIGNED: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.sign) }}
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Apple signing credentials
+        if: env.SIGNED == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: ./scripts/package/macos-signing-setup.sh
+      - name: Package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          APPLE_REQUIRE_SIGNING: ${{ env.SIGNED == 'true' && '1' || '0' }}
+          APPLE_NOTARIZE: ${{ env.SIGNED == 'true' && '1' || '0' }}
+        run: |
+          [[ -z "$TAG" ]] || export HUSH_VERSION="${TAG#v}"
+          ./scripts/package/macos.sh
+      - name: Scan the sample with the packaged app
+        run: |
+          hush=target/release/bundle/Hush.app/Contents/MacOS/hush
+          "$hush" --scan assets/sample.png | tee found.txt
+          grep -q Email found.txt
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 "$hush" --scan assets/sample.png | grep -q Email
+          else
+            echo "::notice::Rosetta is not available; the Intel slice was not run."
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hush-macos-universal
+          path: |
+            target/release/bundle/Hush-macos-universal.zip
+            target/release/bundle/Hush-macos-universal.dmg
+            target/release/bundle/Hush-macos-universal.*.sha256
+          if-no-files-found: error
+      - name: Remove Apple signing credentials
+        if: always() && env.APPLE_SIGNING_DIR != ''
+        run: |
+          security delete-keychain "$APPLE_SIGNING_DIR/signing.keychain-db" || true
+          rm -rf "$APPLE_SIGNING_DIR"
+
+  attach:
+    name: Attach to release
+    if: github.event_name == 'release'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Hush-macos-universal
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum -c Hush-macos-universal.zip.sha256 Hush-macos-universal.dmg.sha256
+          gh release upload "$TAG" Hush-macos-universal.{zip,dmg} Hush-macos-universal.{zip,dmg}.sha256 --clobber

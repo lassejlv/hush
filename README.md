@@ -64,5 +64,18 @@ cargo run --example fixture -- --snap assets/sample.png --scale 2 --theme light
 ```
 
 Debug builds compile dependencies with optimisations so OCR stays quick while developing.
+
+## macOS packages
+
+`scripts/package/macos.sh` builds a universal (Apple silicon and Intel) `Hush.app`, a DMG and a
+ZIP in `target/release/bundle`, signed ad hoc. With `APPLE_SIGN_IDENTITY` and `APPLE_TEAM_ID` set
+it signs with Developer ID, and `APPLE_NOTARIZE=1` (plus `APPLE_NOTARY_KEY`,
+`APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) notarizes and staples the app and the DMG.
+
+The macOS workflow packages every push and pull request ad hoc. Publishing a GitHub release, or
+running the workflow by hand with *sign* ticked, signs and notarizes with Developer ID; a release
+also gets the DMG, ZIP and checksums attached. That uses the `APPLE_TEAM_ID` repository variable
+and the `APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`,
+`APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` secrets.
 On Linux, building needs `libxkbcommon-dev` and `libwayland-dev`, and a window needs
 `libxkbcommon-x11-0`, `libxcursor1` and a Vulkan driver.
