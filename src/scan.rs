@@ -32,6 +32,64 @@ impl Kind {
             Kind::Password => "Password",
         }
     }
+
+    /// What a list shows of a match: enough to recognise it, never the part that matters.
+    pub fn preview(self, text: &str) -> String {
+        const DOTS: &str = "••••";
+        let text = text.trim();
+        match self {
+            Kind::Email => match text.split_once('@') {
+                Some((user, domain)) => {
+                    let first = user.chars().next().map(String::from).unwrap_or_default();
+                    format!("{first}{DOTS}@{}", domain.trim())
+                }
+                None => DOTS.into(),
+            },
+            Kind::Card => {
+                let d = digits(text);
+                let last: String = d[d.len().saturating_sub(4)..]
+                    .iter()
+                    .filter_map(|n| char::from_digit(*n, 10))
+                    .collect();
+                format!("{DOTS} {last}")
+            }
+            Kind::Phone | Kind::Ssn => mask(text, |i, n| i + 4 >= n),
+            Kind::Iban => mask(text, |i, n| i < 4 || i + 2 >= n),
+            Kind::Cpr => mask(text, |i, _| i < 6),
+            Kind::Ip => {
+                let parts: Vec<&str> = text.split('.').collect();
+                parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if i < 2 {
+                            (*p).to_string()
+                        } else {
+                            "•".repeat(p.len())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".")
+            }
+            Kind::Secret => format!("{}{DOTS}", text.chars().take(3).collect::<String>()),
+            Kind::Password => "••••••".into(),
+        }
+    }
+}
+
+/// `text` with each letter and digit not kept by `keep(index, count)` turned into a dot.
+fn mask(text: &str, keep: impl Fn(usize, usize) -> bool) -> String {
+    let n = text.chars().filter(char::is_ascii_alphanumeric).count();
+    let mut i = 0;
+    text.chars()
+        .map(|c| {
+            if !c.is_ascii_alphanumeric() {
+                return c;
+            }
+            i += 1;
+            if keep(i - 1, n) { c } else { '•' }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +240,27 @@ mod tests {
             .into_iter()
             .map(|h| (h.kind, &text[h.range]))
             .collect()
+    }
+
+    #[test]
+    fn previews_keep_only_what_recognises_a_match() {
+        let cases = [
+            (Kind::Email, "lasse@vestergaard.dk", "l••••@vestergaard.dk"),
+            (Kind::Card, "4242 4242 4242 4242", "•••• 4242"),
+            (Kind::Phone, "+45 28 91 44 07", "+•• •• •• 44 07"),
+            (
+                Kind::Iban,
+                "DK50 0040 0440 1162 43",
+                "DK50 •••• •••• •••• 43",
+            ),
+            (Kind::Cpr, "010190-1234", "010190-••••"),
+            (Kind::Ip, "192.168.1.42", "192.168.•.••"),
+            (Kind::Secret, "sk-proj-abcdefghijklmnop", "sk-••••"),
+            (Kind::Password, "hunter2", "••••••"),
+        ];
+        for (kind, text, preview) in cases {
+            assert_eq!(kind.preview(text), preview, "{kind:?}");
+        }
     }
 
     #[test]

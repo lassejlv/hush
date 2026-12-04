@@ -16,7 +16,7 @@ mod redact;
 mod scan;
 mod worker;
 
-use std::f32::consts::PI;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -24,8 +24,9 @@ use std::time::Duration;
 use rune::prefs::Prefs;
 use rune::{
     AppSpec, Chord, ClipboardContent, ClipboardImage, Color, Cursor, Cx, Drag, El,
-    FileDialogOptions, Key, KeyEvent, Phase, Pixels, PointerPress, Shadow, SystemMaterial,
-    TextStyle, Transition, Tx, WindowBackdrop, WindowOptions, col, el, icon, row, text,
+    FileDialogOptions, Icon, Key, KeyEvent, Phase, Pixels, PointerPress, ScrollSpec, Shadow,
+    SystemMaterial, TextStyle, Transition, Tx, WindowBackdrop, WindowOptions, col, el, icon, row,
+    spacer, text,
 };
 use rune_kit::{
     Button, ButtonMetrics, ButtonVariant, BySize, IconButton, IconButtonMetrics, IconButtonVariant,
@@ -46,9 +47,11 @@ static OPEN: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+o").expect("ch
 static UNDO: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+z").expect("chord"));
 
 const IMAGE_TYPES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
-const PAD: f32 = 28.0;
-const BAR_H: f32 = 48.0;
-const BAR_GAP: f32 = 16.0;
+const SIDE_W: f32 = 272.0;
+/// The picture panel's gap to the window's top, right and bottom edges.
+const INSET: f32 = 8.0;
+const PANEL_PAD: f32 = 32.0;
+const ABOUT: &str = "Emails, phone numbers, cards, IBANs, CPR numbers, IP addresses and keys are found and hidden on this computer. Nothing is uploaded.";
 const FLASH_SECS: f64 = 1.5;
 const PREFS_ID: &str = "dev.hush";
 /// How much of the page colour frosts the blurred desktop: about 30% where the system material
@@ -61,6 +64,8 @@ struct Mark {
     id: u64,
     rect: Rect,
     kind: Option<Kind>,
+    /// Left visible on purpose: listed, but not hidden in the picture or the export.
+    shown: bool,
 }
 
 struct Region {
@@ -74,6 +79,8 @@ struct Doc {
     base: Pixels,
     name: String,
     regions: Vec<Region>,
+    /// What the list shows of each finding, masked, by mark id.
+    previews: HashMap<u64, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +111,8 @@ struct App {
     style: Style,
     strength: f32,
     selected: Option<u64>,
+    /// The area under the pointer, on the picture or as a row in the list.
+    hover: Option<u64>,
     gesture: Gesture,
     draft: Pixels,
     undo: Vec<Vec<Mark>>,
@@ -128,6 +137,7 @@ impl App {
             style: Style::Blur,
             strength: 0.5,
             selected: None,
+            hover: None,
             gesture: Gesture::Idle,
             draft: Pixels::new(),
             undo: Vec::new(),
@@ -206,8 +216,10 @@ impl App {
             base,
             name,
             regions: Vec::new(),
+            previews: HashMap::new(),
         });
         self.selected = None;
+        self.hover = None;
         self.gesture = Gesture::Idle;
         self.undo.clear();
     }
@@ -253,7 +265,10 @@ impl App {
 
     fn add_found(&mut self, found: Vec<Finding>) {
         for f in found {
-            self.push_region(f.rect, Some(f.kind));
+            let id = self.push_region(f.rect, Some(f.kind));
+            if let Some(doc) = &mut self.doc {
+                doc.previews.insert(id, f.kind.preview(&f.text));
+            }
         }
     }
 
@@ -263,7 +278,12 @@ impl App {
         let (style, strength) = (self.style, self.strength);
         if let Some(doc) = &mut self.doc {
             let region = Region {
-                mark: Mark { id, rect, kind },
+                mark: Mark {
+                    id,
+                    rect,
+                    kind,
+                    shown: false,
+                },
                 patch: Pixels::new(),
             };
             render(&doc.pic, rect, &region.patch, style, strength);
@@ -329,6 +349,36 @@ impl App {
             doc.regions.retain(|r| r.mark.id != id);
         }
         self.selected = None;
+        self.hover = self.hover.filter(|h| *h != id);
+    }
+
+    fn toggle_shown(&mut self, id: u64) {
+        self.checkpoint();
+        if let Some(r) = self
+            .doc
+            .as_mut()
+            .and_then(|d| d.regions.iter_mut().find(|r| r.mark.id == id))
+        {
+            r.mark.shown = !r.mark.shown;
+        }
+    }
+
+    fn hover_mark(&mut self, id: u64, inside: bool) {
+        if inside {
+            self.hover = Some(id);
+        } else if self.hover == Some(id) {
+            self.hover = None;
+        }
+    }
+
+    /// The areas that get hidden: every one not left visible on purpose.
+    fn hidden_rects(&self) -> Vec<Rect> {
+        self.doc
+            .iter()
+            .flat_map(|d| d.regions.iter())
+            .filter(|r| !r.mark.shown)
+            .map(|r| r.mark.rect)
+            .collect()
     }
 
     fn set_rect(&mut self, id: u64, rect: Rect) {
@@ -480,7 +530,7 @@ impl App {
         let (Some(doc), Some(w)) = (&self.doc, &self.worker) else {
             return;
         };
-        let regions = doc.regions.iter().map(|r| r.mark.rect).collect();
+        let regions = self.hidden_rects();
         w.send(Job::Export {
             pic: doc.pic.clone(),
             regions,
@@ -512,6 +562,7 @@ impl App {
         self.seq += 1;
         self.scan = Scan::Idle;
         self.selected = None;
+        self.hover = None;
         self.gesture = Gesture::Idle;
         self.undo.clear();
         self.notice = None;
@@ -529,6 +580,21 @@ impl App {
                 .expect("the sample scans");
             self.add_found(found);
             self.scan = Scan::Done;
+        }
+    }
+
+    /// The scanned sample with one finding pointed at in the list and one left visible.
+    fn review(&mut self) {
+        self.load_sample(true);
+        let id_of = |s: &App, kind: Kind| {
+            s.marks()
+                .iter()
+                .find(|m| m.kind == Some(kind))
+                .map(|m| m.id)
+        };
+        self.hover = id_of(self, Kind::Card);
+        if let Some(id) = id_of(self, Kind::Secret) {
+            self.toggle_shown(id);
         }
     }
 }
@@ -590,13 +656,15 @@ fn kit(dark: bool) -> Kit {
     k
 }
 
-/// The kit for controls sitting on the glass toolbar: tracks and grooves as translucent steps of
+/// The kit for controls sitting on the frosted window: tracks and grooves as translucent steps of
 /// the ink, so they read over the blur in both themes instead of as dark holes.
 fn glass_kit(k: &Kit) -> Kit {
     let mut g = k.clone();
-    let ink = if k.dark { Color::WHITE } else { Color::BLACK };
+    let ink = ink(k.dark);
     g.c.layer_01 = ink.alpha(if k.dark { 0.06 } else { 0.05 });
     g.c.layer_03 = ink.alpha(if k.dark { 0.16 } else { 0.10 });
+    g.c.bg_button_neutral = ink.alpha(if k.dark { 0.09 } else { 0.06 });
+    g.elevation.button_neutral = Vec::new();
     if k.dark {
         g.c.bg_base = Color::WHITE.alpha(0.14);
     }
@@ -623,11 +691,48 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let (ww, wh) = cx.window_size();
     let scale = cx.env().scale;
     let alpha = page_alpha(s, cx);
-    let mut root = col()
+    let hex = |h: &str| rune::color::hex(h).expect("a valid colour");
+    let ink = ink(k.dark);
+    let (ground, panel_fill, panel_alpha) = if k.dark {
+        (k.c.page, hex("#111111"), 0.74)
+    } else {
+        (hex("#F5F5F5"), Color::WHITE, 0.78)
+    };
+    let room = ((ww - SIDE_W - INSET).max(1.0), (wh - 2.0 * INSET).max(1.0));
+    let mut panel = el()
+        .key("panel")
+        .w_full()
+        .grow(1.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(panel_fill.alpha(if alpha < 1.0 { panel_alpha } else { 1.0 }))
+        .border(1.0, ink.alpha(if k.dark { 0.10 } else { 0.08 }))
+        .shadow(
+            12.0,
+            40.0,
+            Color::BLACK.alpha(if k.dark { 0.35 } else { 0.08 }),
+        )
+        .child(match &s.doc {
+            None => drop_zone(s, &glass_kit(&k)),
+            Some(doc) => canvas(s, doc, &k, room, scale),
+        });
+    if s.drop_hover && s.doc.is_some() {
+        panel = panel.child(
+            el().key("drop-ring")
+                .pin(Some(12.0), Some(12.0), Some(12.0), Some(12.0))
+                .radius(12.0)
+                .continuous_corners()
+                .fill(ink.alpha(0.03))
+                .border(1.5, ink.alpha(0.35))
+                .border_dash(6.0, 6.0)
+                .transition(Transition::opacity()),
+        );
+    }
+    let mut root = row()
         .key("window")
         .w_full()
         .h_full()
-        .fill(k.c.page.alpha(alpha))
+        .fill(ground.alpha(alpha))
         .on_secondary_press(|s: &mut App, at: PointerPress, _tx: &mut Tx| s.menu_at = Some(at))
         .on_drop_files(|s: &mut App, files: &[PathBuf], _tx: &mut Tx| {
             if let Some(path) = files.first() {
@@ -635,25 +740,19 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             }
         })
         .accepts_extensions(IMAGE_TYPES)
-        .on_drop_hover(|s: &mut App, over: bool, _tx: &mut Tx| s.drop_hover = over);
-    root = match &s.doc {
-        None => root.child(empty(s, &k)),
-        Some(doc) => root
-            .child(canvas(s, doc, &k, (ww, wh), scale))
-            .child(toolbar(s, doc, &k)),
-    };
-    if s.drop_hover {
-        root = root.child(
-            el().key("drop-ring")
-                .pin(Some(12.0), Some(12.0), Some(12.0), Some(12.0))
-                .radius(20.0)
-                .continuous_corners()
-                .fill(k.c.text_base.alpha(0.03))
-                .border(1.5, k.c.text_base.alpha(0.3))
-                .border_dash(6.0, 6.0)
-                .transition(Transition::opacity()),
+        .on_drop_hover(|s: &mut App, over: bool, _tx: &mut Tx| s.drop_hover = over)
+        .child(sidebar(s, &k))
+        .child(
+            col()
+                .key("stage")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .pt(INSET)
+                .pr(INSET)
+                .pb(INSET)
+                .child(panel),
         );
-    }
     if alpha < 1.0 && cfg!(target_os = "macos") {
         root = root.system_material(SystemMaterial::Popover);
     }
@@ -673,104 +772,471 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_paste_content(|s: &mut App, content: &ClipboardContent, _tx: &mut Tx| s.paste(content))
 }
 
-fn empty(s: &App, k: &Kit) -> El {
+/// The neutral ink the chrome is drawn in: white on dark, black on light.
+fn ink(dark: bool) -> Color {
+    if dark { Color::WHITE } else { Color::BLACK }
+}
+
+fn meta() -> TextStyle {
+    TextStyle::new(12.0, 400.0)
+}
+
+fn sidebar(s: &App, page: &Kit) -> El {
+    let k = &glass_kit(page);
+    let name = TextStyle::new(13.0, 500.0);
+    let mut head = row().key("head").h(52.0).pl(4.0).gap(8.0).center_y();
+    head = match &s.doc {
+        None => head.child(text("Hush").font(name).color(k.c.text_base)),
+        Some(doc) => head
+            .child(
+                text(doc.name.clone())
+                    .font(name)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .key("name"),
+            )
+            .child(
+                text(format!("{} × {}", doc.pic.w, doc.pic.h))
+                    .font(meta())
+                    .color(k.c.text_muted)
+                    .key("size"),
+            )
+            .child(spacer())
+            .child(
+                IconButton::new(&glyphs::CLOSE)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Close image")
+                    .help("Close image")
+                    .on_press(|s: &mut App| s.clear())
+                    .build(k)
+                    .key("close"),
+            ),
+    };
+    let mut side = col()
+        .key("sidebar")
+        .w(SIDE_W)
+        .h_full()
+        .pl(16.0)
+        .pr(12.0)
+        .pb(16.0)
+        .child(head);
+    side = match &s.doc {
+        None => side
+            .child(
+                text(ABOUT)
+                    .font(meta())
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .px(4.0)
+                    .key("about"),
+            )
+            .child(spacer()),
+        Some(doc) => side.child(findings(s, doc, k)),
+    };
+    if let Some(n) = &s.notice {
+        side = side.child(
+            text(n.clone())
+                .font(meta())
+                .color(k.c.text_muted)
+                .wrap()
+                .px(4.0)
+                .pb(12.0)
+                .key("notice"),
+        );
+    }
+    side.child(controls(s, k))
+}
+
+fn findings(s: &App, doc: &Doc, k: &Kit) -> El {
+    let total = doc.regions.len();
+    let hidden = doc.regions.iter().filter(|r| !r.mark.shown).count();
+    let mut list = col().key("findings").grow(1.0).min_h(0.0);
+    if total > 0 {
+        list = list.child(
+            row()
+                .key("count-row")
+                .h(28.0)
+                .px(4.0)
+                .center_y()
+                .child(text("Hidden").font(meta()).color(k.c.text_muted))
+                .child(spacer())
+                .child(
+                    text(format!("{hidden} of {total}"))
+                        .font(meta())
+                        .color(k.c.text_muted)
+                        .key("count"),
+                ),
+        );
+    }
+    let mut rows = col().key("rows").gap(2.0);
+    for r in &doc.regions {
+        rows = rows.child(finding_row(s, doc, r, k));
+    }
+    let status = match s.scan {
+        Scan::Running => row()
+            .gap(8.0)
+            .center_y()
+            .child(Spinner::new().size(14.0).build(k))
+            .child(
+                text("Looking for details")
+                    .font(meta())
+                    .color(k.c.text_muted),
+            ),
+        Scan::Done if total == 0 => row().child(
+            text("Nothing found. Drag on the picture to hide anything.")
+                .font(meta())
+                .color(k.c.text_muted)
+                .wrap(),
+        ),
+        _ => row().child(
+            text("Drag on the picture to hide anything else.")
+                .font(meta())
+                .color(k.c.text_muted)
+                .wrap(),
+        ),
+    };
+    list.child(
+        col()
+            .key("list")
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(rows)
+            .child(status.key("status").px(4.0).pt(8.0).pb(12.0)),
+    )
+}
+
+fn finding_row(s: &App, doc: &Doc, r: &Region, k: &Kit) -> El {
+    let Mark {
+        id,
+        rect,
+        kind,
+        shown,
+    } = r.mark;
+    let ink = ink(k.dark);
+    let active = s.hover == Some(id) || s.selected == Some(id);
+    let name = kind.map_or("Your area", Kind::label);
+    let value = doc
+        .previews
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("{:.0} × {:.0}", rect.w, rect.h));
+    let mut line = row()
+        .key(format!("row-{id}"))
+        .h(32.0)
+        .pl(4.0)
+        .pr(4.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(if active {
+            ink.alpha(if k.dark { 0.09 } else { 0.07 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .label(format!("{name}, {value}"))
+        .on_press(move |s: &mut App| s.selected = Some(id))
+        .on_hover_change(move |s: &mut App, inside: bool, _tx: &mut Tx| s.hover_mark(id, inside))
+        .child(
+            text(name)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(if shown { k.c.text_muted } else { k.c.text_base }),
+        )
+        .child(
+            text(value)
+                .font(meta())
+                .color(if shown {
+                    k.c.text_faint
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .align(rune::Align::End)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            row_button(
+                "eye",
+                if shown {
+                    &glyphs::EYE
+                } else {
+                    &glyphs::EYE_OFF
+                },
+                if shown { "Hide" } else { "Show" },
+                k.c.text_muted,
+                shown || active,
+                k,
+            )
+            .on_press(move |s: &mut App| s.toggle_shown(id)),
+        );
+    if kind.is_none() {
+        line = line.child(
+            row_button(
+                "remove",
+                &glyphs::CLOSE,
+                "Remove",
+                k.c.danger.icon,
+                active,
+                k,
+            )
+            .on_press(move |s: &mut App| s.remove(id)),
+        );
+    }
+    line
+}
+
+/// A quiet 24 pt icon button inside a list row, shown while the row is hovered or active.
+fn row_button(
+    key: &str,
+    glyph: &'static Icon,
+    label: &'static str,
+    color: Color,
+    visible: bool,
+    k: &Kit,
+) -> El {
+    let b = el()
+        .key(key.to_string())
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(ink(k.dark).alpha(0.08))
+        .role("button")
+        .label(label)
+        .help(label)
+        .cursor(Cursor::Pointer)
+        .child(icon(glyph, 14.0).color(color));
+    if visible {
+        b
+    } else {
+        b.group_opacity(0.0, 1.0)
+    }
+}
+
+fn controls(s: &App, k: &Kit) -> El {
+    let style_index = Style::ALL.iter().position(|st| *st == s.style);
+    let labels = Style::ALL.map(Style::label);
+    let pct = format!("{:.0}%", s.strength * 100.0);
+    let mut block = col()
+        .key("controls")
+        .gap(12.0)
+        .px(4.0)
+        .child(
+            SegmentedControl::new(&labels, style_index)
+                .label("Style")
+                .width(Some(SIDE_W - 36.0))
+                .on_pick(|s: &mut App, i: usize, _tx: &mut Tx| s.set_style(Style::ALL[i]))
+                .build(k)
+                .key("style"),
+        )
+        .child(
+            row()
+                .key("strength-row")
+                .h(32.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("Strength")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Slider::new("strength", s.strength)
+                        .label("Strength")
+                        .hide_label()
+                        .value_text(pct.clone())
+                        .width(128.0)
+                        .disabled(s.style == Style::Black)
+                        .on_change(|s: &mut App, v: f32, _done: bool| s.set_strength(v))
+                        .build(k),
+                )
+                .child(
+                    text(pct)
+                        .font(meta())
+                        .color(k.c.text_muted)
+                        .align(rune::Align::End)
+                        .grow(1.0)
+                        .key("strength-value"),
+                ),
+        );
+    if s.doc.is_some() {
+        let flashing = |f: Flash| s.flash.is_some_and(|(on, _)| on == f);
+        block = block.child(
+            row()
+                .key("actions")
+                .gap(8.0)
+                .child(
+                    Button::new(if flashing(Flash::Saved) {
+                        "Saved"
+                    } else {
+                        "Save"
+                    })
+                    .rolling("save-label")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| s.save(tx))
+                    .build(k)
+                    .key("save")
+                    .grow(1.0),
+                )
+                .child(
+                    Button::new(if flashing(Flash::Copied) {
+                        "Copied"
+                    } else {
+                        "Copy"
+                    })
+                    .rolling("copy-label")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut App| s.export(Target::Clipboard))
+                    .build(k)
+                    .key("copy")
+                    .grow(1.0),
+                ),
+        );
+    }
+    block
+}
+
+fn drop_zone(s: &App, k: &Kit) -> El {
     let mod_key = if cfg!(target_os = "macos") {
         "⌘"
     } else {
         "Ctrl"
     };
-    let hint = row()
-        .key("hint")
-        .gap(10.0)
-        .center_y()
-        .child(Keybind::new(&[mod_key, "V"]).build(k))
-        .child(text("or").font(k.ty.small).color(k.c.text_muted))
+    let ink = ink(k.dark);
+    el().key("drop")
+        .pin(Some(16.0), Some(16.0), Some(16.0), Some(16.0))
+        .radius(12.0)
+        .continuous_corners()
+        .border(1.5, ink.alpha(if s.drop_hover { 0.35 } else { 0.14 }))
+        .border_dash(6.0, 6.0)
+        .fill(if s.drop_hover {
+            ink.alpha(0.03)
+        } else {
+            Color::TRANSPARENT
+        })
         .child(
-            Button::new("Open image")
-                .variant(ButtonVariant::Neutral)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.ask_open(tx))
-                .build(k)
-                .key("open"),
-        );
-    let mut empty = col()
-        .key("empty")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(12.0)
-        .transition(Transition::opacity())
-        .child(text("Paste a screenshot").font(TextStyle::new(20.0, 500.0)).color(k.c.text_base).key("title"))
-        .child(
-            text("Emails, phone numbers, cards, CPR numbers and keys get found and hidden. Nothing leaves this computer.")
-                .font(k.ty.body)
-                .color(k.c.text_muted)
-                .wrap()
-                .max_w(380.0)
-                .align(rune::Align::Center)
-                .key("lede"),
+            col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(10.0)
+                .transition(Transition::opacity())
+                .child(
+                    text("Drop a screenshot here")
+                        .font(TextStyle::new(15.0, 500.0))
+                        .color(k.c.text_base)
+                        .key("title"),
+                )
+                .child(
+                    row()
+                        .key("hint")
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text("or paste it with")
+                                .font(TextStyle::new(13.0, 400.0))
+                                .color(k.c.text_muted),
+                        )
+                        .child(Keybind::new(&[mod_key, "V"]).build(k)),
+                )
+                .child(el().h(8.0))
+                .child(
+                    Button::new("Open image…")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.ask_open(tx))
+                        .build(k)
+                        .key("open"),
+                ),
         )
-        .child(el().h(8.0))
-        .child(hint);
-    if let Some(n) = &s.notice {
-        empty = empty.child(
-            text(n.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .max_w(380.0)
-                .align(rune::Align::Center)
-                .key("notice"),
-        );
-    }
-    empty
 }
 
-fn canvas(s: &App, doc: &Doc, k: &Kit, (ww, wh): (f32, f32), scale: f32) -> El {
+fn canvas(s: &App, doc: &Doc, k: &Kit, (pw, ph): (f32, f32), scale: f32) -> El {
     let (iw, ih) = (doc.pic.w as f32, doc.pic.h as f32);
     let room = (
-        (ww - 2.0 * PAD).max(1.0),
-        (wh - PAD - BAR_H - 2.0 * BAR_GAP).max(1.0),
+        (pw - 2.0 * PANEL_PAD).max(1.0),
+        (ph - 2.0 * PANEL_PAD).max(1.0),
     );
     let fit = (room.0 / iw).min(room.1 / ih).min(1.0 / scale.max(1.0));
     let (dw, dh) = (iw * fit, ih * fit);
-    let shadow = if k.dark {
-        Color::BLACK.alpha(0.5)
-    } else {
-        Color::BLACK.alpha(0.12)
-    };
     let mut picture = el()
         .key(format!("picture-{}", doc.seq))
-        .absolute(
-            ((ww - dw) / 2.0).round(),
-            (PAD + (room.1 - dh) / 2.0).round(),
-        )
+        .absolute(((pw - dw) / 2.0).round(), ((ph - dh) / 2.0).round())
         .size(dw, dh)
         .pixels(&doc.base)
-        .radius(6.0)
-        .shadow(12.0, 40.0, shadow)
+        .radius(10.0)
+        .continuous_corners()
+        .border(1.0, Color::BLACK.alpha(0.06))
+        .shadow(
+            10.0,
+            32.0,
+            Color::BLACK.alpha(if k.dark { 0.4 } else { 0.14 }),
+        )
         .cursor(Cursor::Crosshair)
         .label("Image")
         .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| s.draw(d, fit))
         .transition(Transition::opacity().combined(Transition::scale(0.985)));
     for r in &doc.regions {
-        picture = picture.child(region(r, fit, s.selected == Some(r.mark.id)));
+        let id = r.mark.id;
+        if s.hover == Some(id) || s.selected == Some(id) {
+            picture = picture.child(ring(r.mark.rect, fit).key(format!("ring-{id}")));
+        }
+        picture = picture.child(region(r, fit, s.selected == Some(id)));
+    }
+    let tagged = s
+        .hover
+        .or(s.selected)
+        .and_then(|id| doc.regions.iter().find(|r| r.mark.id == id));
+    if let Some(r) = tagged {
+        picture = picture.child(tag(r.mark, fit, dw, k.dark));
     }
     if let Gesture::Draw { from, to } = s.gesture {
         let r = Rect::spanning(from, to);
-        picture = picture.child(
-            el().key("draft")
-                .absolute(r.x * fit, r.y * fit)
-                .size(r.w * fit, r.h * fit)
-                .pixels(&s.draft)
-                .border(1.5, Color::WHITE.alpha(0.9))
-                .transition(Transition::none()),
-        );
+        picture = picture
+            .child(
+                ring(r, fit)
+                    .key("draft-ring")
+                    .transition(Transition::none()),
+            )
+            .child(
+                el().key("draft")
+                    .absolute(r.x * fit, r.y * fit)
+                    .size(r.w * fit, r.h * fit)
+                    .pixels(&s.draft)
+                    .transition(Transition::none()),
+            );
     }
     picture
 }
 
+/// The outline around the area being looked at, 3 pt out from it: a dark line with a white halo,
+/// so it reads on light and dark pictures alike. It sits under the area, which keeps the pointer.
+fn ring(rect: Rect, fit: f32) -> El {
+    let line = rune::color::hex("#171717").expect("a valid colour");
+    let halo = Color::WHITE.alpha(0.8);
+    el().absolute(rect.x * fit - 3.0, rect.y * fit - 3.0)
+        .size(rect.w * fit + 6.0, rect.h * fit + 6.0)
+        .radius(4.0)
+        .border(1.5, line)
+        .box_shadow(Shadow {
+            spread: 1.0,
+            color: halo,
+            ..Shadow::default()
+        })
+        .transition(Transition::opacity())
+}
+
 fn region(r: &Region, fit: f32, selected: bool) -> El {
-    let Mark { id, rect, kind } = r.mark;
+    let Mark {
+        id,
+        rect,
+        kind,
+        shown,
+    } = r.mark;
     let (w, h) = (rect.w * fit, rect.h * fit);
     let appear = if kind.is_some() {
         Transition::opacity().combined(Transition::scale(0.9))
@@ -781,205 +1247,64 @@ fn region(r: &Region, fit: f32, selected: bool) -> El {
         .key(format!("mark-{id}"))
         .absolute(rect.x * fit, rect.y * fit)
         .size(w, h)
-        .pixels(&r.patch)
         .cursor(Cursor::Grab)
-        .help(kind.map_or("Hidden area", Kind::label))
-        .border(1.0, Color::TRANSPARENT)
-        .hover_border(Color::WHITE.alpha(0.75))
+        .label(kind.map_or("Your area", Kind::label))
         .transition(appear)
+        .on_hover_change(move |s: &mut App, inside: bool, _tx: &mut Tx| s.hover_mark(id, inside))
         .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| s.drag_mark(id, d, fit, false));
+    if !shown {
+        e = e.pixels(&r.patch);
+    }
     if selected {
-        e = e
-            .border(1.5, Color::WHITE)
-            .box_shadow(Shadow {
-                spread: 1.0,
-                color: Color::BLACK.alpha(0.45),
-                ..Shadow::default()
-            })
-            .child(
-                el().key("resize")
-                    .absolute(w - 6.0, h - 6.0)
-                    .size(12.0, 12.0)
-                    .radius(6.0)
-                    .fill(Color::WHITE)
-                    .shadow(1.0, 4.0, Color::BLACK.alpha(0.45))
-                    .cursor(Cursor::ResizeNwse)
-                    .label("Resize")
-                    .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| {
-                        s.drag_mark(id, d, fit, true)
-                    }),
-            )
-            .child(
-                el().key("remove")
-                    .absolute(w - 10.0, -10.0)
-                    .size(20.0, 20.0)
-                    .radius(10.0)
-                    .fill(Color::BLACK.alpha(0.82))
-                    .hover(Color::WHITE.alpha(0.12))
-                    .shadow(1.0, 4.0, Color::BLACK.alpha(0.35))
-                    .center()
-                    .role("button")
-                    .label("Remove")
-                    .help("Remove")
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut App| s.remove(id))
-                    .child(icon(&glyphs::CLOSE, 12.0).color(Color::WHITE)),
-            );
+        e = e.child(
+            el().key("resize")
+                .absolute(w - 6.0, h - 6.0)
+                .size(12.0, 12.0)
+                .radius(6.0)
+                .fill(Color::WHITE)
+                .shadow(1.0, 4.0, Color::BLACK.alpha(0.45))
+                .cursor(Cursor::ResizeNwse)
+                .label("Resize")
+                .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+                    s.drag_mark(id, d, fit, true)
+                }),
+        );
     }
     e
 }
 
-/// Floating bottom chrome in liquid glass: a light fill with a vertical sheen over a 30 pt
-/// backdrop blur, a bright top rim, a faint bottom rim and a soft drop shadow.
-fn glass(e: El, dark: bool) -> El {
-    let (ink, rim) = if dark {
-        (Color::WHITE, Color::WHITE)
+/// The name of the area being looked at, in a pill beside it (left of it near the right edge).
+fn tag(mark: Mark, fit: f32, dw: f32, dark: bool) -> El {
+    let label = mark.kind.map_or("Your area", Kind::label);
+    let (fill, fg) = if dark {
+        (
+            Color::WHITE,
+            rune::color::hex("#0A0A0A").expect("a valid colour"),
+        )
     } else {
-        (Color::BLACK, Color::WHITE)
+        (
+            rune::color::hex("#171717").expect("a valid colour"),
+            Color::WHITE,
+        )
     };
-    let fill = if dark {
-        Color::WHITE.alpha(0.07)
+    let r = mark.rect;
+    let (x, y, w, h) = (r.x * fit, r.y * fit, r.w * fit, r.h * fit);
+    let width = label.chars().count() as f32 * 6.6 + 18.0;
+    let left = if x + w + 8.0 + width <= dw {
+        x + w + 8.0
     } else {
-        Color::WHITE.alpha(0.72)
+        (x - 8.0 - width).max(0.0)
     };
-    let sheen = if dark {
-        [
-            (0.0, Color::WHITE.alpha(0.14)),
-            (0.5, Color::WHITE.alpha(0.03)),
-            (1.0, Color::WHITE.alpha(0.06)),
-        ]
-    } else {
-        [
-            (0.0, Color::WHITE.alpha(0.7)),
-            (0.5, Color::WHITE.alpha(0.2)),
-            (1.0, Color::WHITE.alpha(0.35)),
-        ]
-    };
-    let inset = |y: f32, color: Color| Shadow {
-        y,
-        color,
-        inset: true,
-        ..Shadow::default()
-    };
-    e.backdrop_blur(30.0)
-        .fill(fill)
-        .linear_gradient(PI, sheen)
-        .border(1.0, ink.alpha(if dark { 0.14 } else { 0.08 }))
-        .box_shadow(inset(1.0, rim.alpha(if dark { 0.38 } else { 0.9 })))
-        .box_shadow(inset(-1.0, ink.alpha(if dark { 0.10 } else { 0.04 })))
-        .shadow(
-            10.0,
-            36.0,
-            Color::BLACK.alpha(if dark { 0.45 } else { 0.12 }),
-        )
-}
-
-fn toolbar(s: &App, doc: &Doc, page: &Kit) -> El {
-    let k = &glass_kit(page);
-    let style_index = Style::ALL.iter().position(|st| *st == s.style);
-    let labels = Style::ALL.map(Style::label);
-    let divider = |key: &str| {
-        el().key(key.to_string())
-            .w(1.0)
-            .h(20.0)
-            .fill(k.c.border_base)
-    };
-    let n = doc.regions.len();
-    let status = match (s.scan, &s.notice) {
-        (Scan::Running, _) => row()
-            .gap(8.0)
-            .center_y()
-            .child(Spinner::new().size(14.0).build(k))
-            .child(text("Scanning").font(k.ty.small).color(k.c.text_muted)),
-        (_, Some(notice)) => row().child(
-            text(notice.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .max_w(220.0),
-        ),
-        (Scan::Done, None) if n == 0 => row().child(
-            text("Nothing found, drag to hide")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        ),
-        _ => row().child(
-            text(format!("{n} hidden"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        ),
-    };
-    let flashing = |f: Flash| s.flash.is_some_and(|(on, _)| on == f);
-    let bar = row()
-        .key("toolbar")
-        .h(BAR_H)
-        .pl(8.0)
-        .pr(8.0)
-        .gap(10.0)
-        .center_y()
-        .radius(18.0)
-        .continuous_corners()
-        .child(
-            IconButton::new(&glyphs::CLOSE)
-                .variant(IconButtonVariant::Ghost)
-                .label("Close image")
-                .help("Close image")
-                .on_press(|s: &mut App| s.clear())
-                .build(k)
-                .key("close"),
-        )
-        .child(divider("divider-1"))
-        .child(
-            SegmentedControl::new(&labels, style_index)
-                .label("Style")
-                .width(Some(240.0))
-                .on_pick(|s: &mut App, i: usize, _tx: &mut Tx| s.set_style(Style::ALL[i]))
-                .build(k)
-                .key("style"),
-        )
-        .child(
-            Slider::new("strength", s.strength)
-                .label("Strength")
-                .hide_label()
-                .value_text(format!("{:.0}%", s.strength * 100.0))
-                .width(120.0)
-                .disabled(s.style == Style::Black)
-                .on_change(|s: &mut App, v: f32, _done: bool| s.set_strength(v))
-                .build(k),
-        )
-        .child(divider("divider-2"))
-        .child(status.key("status").min_w(96.0))
-        .child(
-            Button::new(if flashing(Flash::Saved) {
-                "Saved"
-            } else {
-                "Save"
-            })
-            .rolling("save-label")
-            .variant(ButtonVariant::Ghost)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| s.save(tx))
-            .build(k)
-            .key("save"),
-        )
-        .child(
-            Button::new(if flashing(Flash::Copied) {
-                "Copied"
-            } else {
-                "Copy"
-            })
-            .rolling("copy-label")
-            .variant(ButtonVariant::Contrast)
-            .on_press(|s: &mut App| s.export(Target::Clipboard))
-            .build(k)
-            .key("copy"),
-        );
     row()
-        .key("bar-band")
-        .pin(Some(0.0), None, Some(0.0), Some(BAR_GAP))
-        .h(BAR_H)
-        .center()
-        .transition(Transition::offset(0.0, 16.0).combined(Transition::opacity()))
-        .child(glass(bar, k.dark))
+        .key("tag")
+        .absolute(left, y + h / 2.0 - 11.0)
+        .h(22.0)
+        .px(9.0)
+        .radius(11.0)
+        .fill(fill)
+        .center_y()
+        .transition(Transition::opacity())
+        .child(text(label).font(TextStyle::new(12.0, 500.0)).color(fg))
 }
 
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
@@ -1050,7 +1375,12 @@ fn spec() -> AppSpec<App> {
                 let id = s.push_region(Rect::new(64.0, 64.0, 330.0, 50.0), None);
                 s.selected = Some(id);
             }),
+            ("review", App::review),
             ("glass-empty", |s| s.assume_blur = true),
+            ("glass-review", |s| {
+                s.assume_blur = true;
+                s.review();
+            }),
             ("glass-found", |s| {
                 s.assume_blur = true;
                 s.load_sample(true);
@@ -1253,20 +1583,58 @@ mod tests {
         assert!(marks(&rt).is_empty(), "undo again removes the drawn area");
     }
 
+    fn click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("no element keyed {key:?}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
     #[test]
-    fn the_remove_chip_deletes_its_area() {
+    fn a_drawn_areas_row_removes_it() {
         let mut rt = runtime(false);
         let from = blank(&rt);
         drag(&mut rt, from, (from.0 + 80.0, from.1 + 30.0));
         let id = marks(&rt)[0].id;
-        let (x, y) = rt
-            .find(&format!("mark-{id}/remove"))
-            .expect("a remove chip");
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        settle(&mut rt);
+        click(&mut rt, &format!("row-{id}/remove"));
         assert!(marks(&rt).is_empty());
+    }
+
+    #[test]
+    fn the_eye_leaves_a_finding_visible_and_out_of_the_export() {
+        let mut rt = runtime(true);
+        let id = marks(&rt)[0].id;
+        click(&mut rt, &format!("row-{id}/eye"));
+        assert!(marks(&rt)[0].shown);
+        assert_eq!(rt.state.hidden_rects().len(), 7);
+        let count = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("count"))
+            .and_then(|e| e.text);
+        assert_eq!(count.as_deref(), Some("7 of 8"));
+        key(&mut rt, Key::Command('z'), true);
+        assert!(!marks(&rt)[0].shown, "undo hides it again");
+    }
+
+    #[test]
+    fn hovering_a_row_points_at_its_area_on_the_picture() {
+        let mut rt = runtime(true);
+        let id = marks(&rt)[2].id;
+        let (x, y) = rt.find(&format!("row-{id}")).expect("a row per finding");
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        assert_eq!(rt.state.hover, Some(id));
+        let [tx, ty, _, th] = rect(&rt, "tag");
+        let [mx, my, mw, mh] = rect(&rt, &format!("mark-{id}"));
+        assert!(tx > mx + mw, "the label sits right of the area");
+        assert!(
+            (ty + th / 2.0 - (my + mh / 2.0)).abs() < 1.0,
+            "centred on it"
+        );
     }
 
     #[test]
@@ -1350,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_controls_reach_assistive_technology() {
+    fn controls_reach_assistive_technology() {
         let rt = runtime(false);
         let tree = rt.accessibility_json().to_string();
         for name in ["Close image", "Style", "Strength", "Save", "Copy", "Image"] {

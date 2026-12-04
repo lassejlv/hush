@@ -18,9 +18,11 @@ cargo run --release
 | Do | How |
 | --- | --- |
 | Bring in an image | Ctrl+V (⌘V on macOS), drop a file on the window, or Open image (Ctrl+O) |
+| Check what was found | The list on the left, masked; hover a row to outline its spot on the picture |
+| Leave a finding visible | The eye on its row |
 | Hide another area | Drag on the picture |
 | Move or resize an area | Drag it, or drag its corner handle once selected |
-| Remove an area | Select it and press Delete, or press its × |
+| Remove an area | The × on its row, or select it and press Delete |
 | Undo | Ctrl+Z |
 | Copy the result | Copy, or Ctrl+C |
 | Save the result | Save, or Ctrl+S (falls back to ~/Pictures when there's no file dialog) |
